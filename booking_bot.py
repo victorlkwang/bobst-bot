@@ -1,5 +1,5 @@
 """
-Bobst room booking bot -- ONE DAY AT A TIME (single credential).
+Bobst room booking bot -- ONE DAY AT A TIME.
 
 Because booking all 14 days in one cart trips the "180 min per day" limit and
 loses the whole batch, this books each date independently:
@@ -18,10 +18,16 @@ back to the arrows.
 "Leave site?" browser popups (pic3) are auto-accepted. A per-date summary
 prints at the end.
 
+With more than one credential in credential.txt the runs overlap, exactly as
+parallel_bot.py does: once a credential's SSO login passes it gets a 60s head
+start (--handoff-delay), then the next credential starts while it keeps
+booking. --sequential goes back to one whole run after another.
+
 Usage:
     python booking_bot.py                 # default room (see ROOM_TO_BOOK)
     python booking_bot.py LL1-20          # pick the room
     python booking_bot.py LL2-07 --sections 2 --max-days 7
+    python booking_bot.py --sequential    # one credential after another
     python booking_bot.py --help          # all options
 
 The constants below are the defaults; command-line arguments override them.
@@ -165,17 +171,48 @@ def end_notice_visible(page):
         return False
 
 
+# The grid's own time-slot headers carry the day they belong to, e.g.
+# data-date="2026-12-02T09:00:00" (FullCalendar's timeline). Scoped to the
+# grid because the Go To Date popup's day cells have data-date attributes too.
+GRID_DATE_JS = r"""() => {
+  const el = document.querySelector(
+    '.fc-view-harness .fc-timeline-slot[data-date], .fc-view-container .fc-timeline-slot[data-date], '
+    + '.fc-view-harness th[data-date], .fc-view-container th[data-date]');
+  const m = el && /^(\d{4}-\d{2}-\d{2})/.exec(el.getAttribute('data-date') || '');
+  return m ? m[1] : null;
+}"""
+
+
 def read_current_date(page):
-    """Return (human, iso) for the date shown above 'Go To Date' (pic2)."""
+    """Return (human, iso) for the date on the grid.
+
+    The title above it (pic2) comes first. If its wording can't be turned into
+    a date, the grid's slot headers say which day is loaded. Without either,
+    go_to_date can't confirm where it landed and the run falls back to
+    clicking the next arrow once per day ahead, every day.
+    """
+    title = None
     for sel in [".fc-toolbar-title", ".fc-toolbar h2", "h2.fc-toolbar-title"]:
         try:
             loc = page.locator(sel)
             if loc.count() > 0:
                 t = loc.first.inner_text().strip()
                 if t:
-                    return t, _date_iso(t)
+                    title = t
+                    break
         except Exception:
             pass
+    if title and re.fullmatch(r"\d{4}-\d{2}-\d{2}", _date_iso(title)):
+        return title, _date_iso(title)
+    try:
+        iso = page.evaluate(GRID_DATE_JS)
+        if iso:
+            d = datetime.strptime(iso, "%Y-%m-%d").date()
+            return f"{d:%A, %B} {d.day}, {d.year}", iso
+    except Exception:
+        pass
+    if title:
+        return title, _date_iso(title)
     try:
         body = page.inner_text("body")
         m = re.search(r"[A-Z][a-z]+day,\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}", body)
@@ -629,11 +666,27 @@ def on_booking_site(page):
 
 
 def login(page, netid, password):
-    """Returns 'ok', 'no_login_page', 'bad_credentials', 'duo_no_prompt', 'duo_timeout'."""
-    email = page.locator(EMAIL_SEL).first
-    try:
-        email.wait_for(timeout=10000)
-    except Exception:
+    """Returns 'ok', 'no_login_page', 'bad_credentials', 'duo_no_prompt', 'duo_timeout'.
+
+    'ok' also covers an SSO session that was still valid, where Begin Booking
+    Request goes straight back to LibCal without asking for anything.
+    'no_login_page' means neither happened -- the sign-in page never showed
+    up (e.g. it failed to load) -- and counts as a failed login: carrying on
+    as if logged in only fails every remaining day at "Submit my Booking".
+    """
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        settle(page, timeout=3000)
+        if count_safe(page.locator(EMAIL_SEL)) > 0:
+            break
+        if on_booking_site(page) and (
+                count_safe(page.get_by_role("button", name="Submit my Booking")) > 0
+                or count_safe(page.get_by_role("button", name="Continue")) > 0):
+            log("  already signed in")
+            return "ok"
+        page.wait_for_timeout(500)
+    else:
+        log(f"  no sign-in page appeared (browser is at {urlparse(page.url).hostname})")
         return "no_login_page"
 
     log("  entering NetID / password...")
@@ -832,7 +885,10 @@ def run_for_credential(page, netid, password, name, idx, room=ROOM_TO_BOOK,
             if start_date is None:
                 start_date = shown_date(page)
             if start_date is None:
-                advance_to_offset(page, offset)  # title unreadable: step blind
+                # Neither the title nor the grid says which day this is, so
+                # Go To Date can't be checked: step blind, one click per day.
+                log(f"  can't read the grid's date; clicking next {offset} time(s)")
+                advance_to_offset(page, offset)
             else:
                 target = start_date + timedelta(days=offset)
                 if not go_to_date(page, target) and not end_notice_visible(page):
@@ -867,7 +923,7 @@ def run_for_credential(page, netid, password, name, idx, room=ROOM_TO_BOOK,
                 # one gets on with booking.
                 if on_login_done:
                     on_login_done(status)
-                if status in ("ok", "no_login_page"):
+                if status == "ok":
                     first_login_done = True
                 else:
                     log(f"{date_human}: login failed ({status})")
@@ -1003,6 +1059,11 @@ def build_parser():
     p.add_argument("--headless", action="store_true",
                    help="run without a visible browser window "
                         "(only works with a saved session; Duo needs a window)")
+    p.add_argument("--sequential", action="store_true",
+                   help="with several credentials, run them one after another "
+                        "instead of in parallel")
+    from parallel_bot import add_parallel_args
+    add_parallel_args(p)
     return p
 
 
@@ -1012,10 +1073,21 @@ def main(argv=None):
     if not creds:
         print("No credentials found in credential.txt")
         return
-    results = [run_one_credential(netid, password, name, i, len(creds),
-                                  room=args.room, sections=args.sections,
-                                  max_days=args.max_days, headless=args.headless)
-               for i, (netid, password, name) in enumerate(creds, start=1)]
+    if len(creds) > 1 and not args.sequential:
+        # Several credentials: overlap them (see parallel_bot.py) instead of
+        # waiting 3-5 minutes for each run to finish before starting the next.
+        from parallel_bot import run_parallel
+        results = run_parallel(creds, room=args.room, sections=args.sections,
+                               max_days=args.max_days,
+                               login_timeout=args.login_timeout,
+                               handoff_delay=args.handoff_delay,
+                               headless=args.headless)
+    else:
+        results = [run_one_credential(netid, password, name, i, len(creds),
+                                      room=args.room, sections=args.sections,
+                                      max_days=args.max_days,
+                                      headless=args.headless)
+                   for i, (netid, password, name) in enumerate(creds, start=1)]
     print_summary(results)
 
 
