@@ -51,7 +51,7 @@ from booking_bot import (
 LOGIN_TIMEOUT = None    # seconds to wait on the login ahead; None = until it resolves
 HANDOFF_DELAY = 60      # head start (s) a credential gets after its login passes
 ALL_DAYS = 1 << 30      # progress value: this credential is done with every day
-LOGIN_PASSED = ("ok", "no_login_page")  # login() statuses that mean "now booking"
+LOGIN_PASSED = ("ok",)  # login() statuses that mean "now booking"
 
 
 def _worker(job, start_event, next_event, progress, login_timeout,

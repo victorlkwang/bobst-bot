@@ -666,11 +666,27 @@ def on_booking_site(page):
 
 
 def login(page, netid, password):
-    """Returns 'ok', 'no_login_page', 'bad_credentials', 'duo_no_prompt', 'duo_timeout'."""
-    email = page.locator(EMAIL_SEL).first
-    try:
-        email.wait_for(timeout=10000)
-    except Exception:
+    """Returns 'ok', 'no_login_page', 'bad_credentials', 'duo_no_prompt', 'duo_timeout'.
+
+    'ok' also covers an SSO session that was still valid, where Begin Booking
+    Request goes straight back to LibCal without asking for anything.
+    'no_login_page' means neither happened -- the sign-in page never showed
+    up (e.g. it failed to load) -- and counts as a failed login: carrying on
+    as if logged in only fails every remaining day at "Submit my Booking".
+    """
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        settle(page, timeout=3000)
+        if count_safe(page.locator(EMAIL_SEL)) > 0:
+            break
+        if on_booking_site(page) and (
+                count_safe(page.get_by_role("button", name="Submit my Booking")) > 0
+                or count_safe(page.get_by_role("button", name="Continue")) > 0):
+            log("  already signed in")
+            return "ok"
+        page.wait_for_timeout(500)
+    else:
+        log(f"  no sign-in page appeared (browser is at {urlparse(page.url).hostname})")
         return "no_login_page"
 
     log("  entering NetID / password...")
@@ -907,7 +923,7 @@ def run_for_credential(page, netid, password, name, idx, room=ROOM_TO_BOOK,
                 # one gets on with booking.
                 if on_login_done:
                     on_login_done(status)
-                if status in ("ok", "no_login_page"):
+                if status == "ok":
                     first_login_done = True
                 else:
                     log(f"{date_human}: login failed ({status})")
