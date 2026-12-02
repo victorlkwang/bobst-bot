@@ -1,5 +1,5 @@
 """
-Bobst room booking bot -- ONE DAY AT A TIME (single credential).
+Bobst room booking bot -- ONE DAY AT A TIME.
 
 Because booking all 14 days in one cart trips the "180 min per day" limit and
 loses the whole batch, this books each date independently:
@@ -18,10 +18,16 @@ back to the arrows.
 "Leave site?" browser popups (pic3) are auto-accepted. A per-date summary
 prints at the end.
 
+With more than one credential in credential.txt the runs overlap, exactly as
+parallel_bot.py does: once a credential's SSO login passes it gets a 60s head
+start (--handoff-delay), then the next credential starts while it keeps
+booking. --sequential goes back to one whole run after another.
+
 Usage:
     python booking_bot.py                 # default room (see ROOM_TO_BOOK)
     python booking_bot.py LL1-20          # pick the room
     python booking_bot.py LL2-07 --sections 2 --max-days 7
+    python booking_bot.py --sequential    # one credential after another
     python booking_bot.py --help          # all options
 
 The constants below are the defaults; command-line arguments override them.
@@ -1003,6 +1009,11 @@ def build_parser():
     p.add_argument("--headless", action="store_true",
                    help="run without a visible browser window "
                         "(only works with a saved session; Duo needs a window)")
+    p.add_argument("--sequential", action="store_true",
+                   help="with several credentials, run them one after another "
+                        "instead of in parallel")
+    from parallel_bot import add_parallel_args
+    add_parallel_args(p)
     return p
 
 
@@ -1012,10 +1023,21 @@ def main(argv=None):
     if not creds:
         print("No credentials found in credential.txt")
         return
-    results = [run_one_credential(netid, password, name, i, len(creds),
-                                  room=args.room, sections=args.sections,
-                                  max_days=args.max_days, headless=args.headless)
-               for i, (netid, password, name) in enumerate(creds, start=1)]
+    if len(creds) > 1 and not args.sequential:
+        # Several credentials: overlap them (see parallel_bot.py) instead of
+        # waiting 3-5 minutes for each run to finish before starting the next.
+        from parallel_bot import run_parallel
+        results = run_parallel(creds, room=args.room, sections=args.sections,
+                               max_days=args.max_days,
+                               login_timeout=args.login_timeout,
+                               handoff_delay=args.handoff_delay,
+                               headless=args.headless)
+    else:
+        results = [run_one_credential(netid, password, name, i, len(creds),
+                                      room=args.room, sections=args.sections,
+                                      max_days=args.max_days,
+                                      headless=args.headless)
+                   for i, (netid, password, name) in enumerate(creds, start=1)]
     print_summary(results)
 
 
