@@ -171,17 +171,48 @@ def end_notice_visible(page):
         return False
 
 
+# The grid's own time-slot headers carry the day they belong to, e.g.
+# data-date="2026-12-02T09:00:00" (FullCalendar's timeline). Scoped to the
+# grid because the Go To Date popup's day cells have data-date attributes too.
+GRID_DATE_JS = r"""() => {
+  const el = document.querySelector(
+    '.fc-view-harness .fc-timeline-slot[data-date], .fc-view-container .fc-timeline-slot[data-date], '
+    + '.fc-view-harness th[data-date], .fc-view-container th[data-date]');
+  const m = el && /^(\d{4}-\d{2}-\d{2})/.exec(el.getAttribute('data-date') || '');
+  return m ? m[1] : null;
+}"""
+
+
 def read_current_date(page):
-    """Return (human, iso) for the date shown above 'Go To Date' (pic2)."""
+    """Return (human, iso) for the date on the grid.
+
+    The title above it (pic2) comes first. If its wording can't be turned into
+    a date, the grid's slot headers say which day is loaded. Without either,
+    go_to_date can't confirm where it landed and the run falls back to
+    clicking the next arrow once per day ahead, every day.
+    """
+    title = None
     for sel in [".fc-toolbar-title", ".fc-toolbar h2", "h2.fc-toolbar-title"]:
         try:
             loc = page.locator(sel)
             if loc.count() > 0:
                 t = loc.first.inner_text().strip()
                 if t:
-                    return t, _date_iso(t)
+                    title = t
+                    break
         except Exception:
             pass
+    if title and re.fullmatch(r"\d{4}-\d{2}-\d{2}", _date_iso(title)):
+        return title, _date_iso(title)
+    try:
+        iso = page.evaluate(GRID_DATE_JS)
+        if iso:
+            d = datetime.strptime(iso, "%Y-%m-%d").date()
+            return f"{d:%A, %B} {d.day}, {d.year}", iso
+    except Exception:
+        pass
+    if title:
+        return title, _date_iso(title)
     try:
         body = page.inner_text("body")
         m = re.search(r"[A-Z][a-z]+day,\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}", body)
@@ -838,7 +869,10 @@ def run_for_credential(page, netid, password, name, idx, room=ROOM_TO_BOOK,
             if start_date is None:
                 start_date = shown_date(page)
             if start_date is None:
-                advance_to_offset(page, offset)  # title unreadable: step blind
+                # Neither the title nor the grid says which day this is, so
+                # Go To Date can't be checked: step blind, one click per day.
+                log(f"  can't read the grid's date; clicking next {offset} time(s)")
+                advance_to_offset(page, offset)
             else:
                 target = start_date + timedelta(days=offset)
                 if not go_to_date(page, target) and not end_notice_visible(page):
